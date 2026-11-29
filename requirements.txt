@@ -1,5 +1,1 @@
-pyshark
-networkx
-matplotlib
-pyshark
-PySimpleGUI
+# nothing to install: pycapmap runs on the Python standard library

@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+core/target/
+.claude/
+*.pcap
+*.pcapng
+*.cap

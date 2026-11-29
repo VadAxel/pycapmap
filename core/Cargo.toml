@@ -1,0 +1,15 @@
+[package]
+name = "pycapmap-core"
+version = "0.1.0"
+edition = "2021"
+description = "Packet engine for pycapmap. Mirrors py_func/engine_py.py; no dependencies."
+
+[[bin]]
+name = "pycapmap-core"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

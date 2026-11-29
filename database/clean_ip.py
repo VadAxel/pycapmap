@@ -1,36 +1,58 @@
-########################################
-# imports
-########################################
+"""Tidy database/badip.txt: drop duplicates and lines that are not addresses.
 
+    python database/clean_ip.py            # clean the bundled list in place
+    python database/clean_ip.py other.txt  # clean another list
+
+The order of the list is kept; comments (#) and CIDR ranges are preserved.
+"""
+
+import ipaddress
 import os
+import shutil
+import sys
 
-########################################
-# func to remove duplicate IPs
-########################################
 
-def remove_duplicates(ip_list):
-    unique_ips = []
-    seen_ips = set()
+def clean(lines):
+    """Return ``(kept_lines, duplicates, invalid)``."""
+    seen = set()
+    kept = []
+    duplicates = invalid = 0
+    for line in lines:
+        text = line.strip()
+        if not text or text.startswith("#"):
+            kept.append(text)
+            continue
+        token = text.split("#", 1)[0].split()[0]
+        try:
+            key = str(ipaddress.ip_network(token, strict=False)) if "/" in token else str(ipaddress.ip_address(token))
+        except ValueError:
+            invalid += 1
+            continue
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        kept.append(text)
+    return kept, duplicates, invalid
 
-    for ip in ip_list:
-        if ip not in seen_ips:
-            unique_ips.append(ip)
-            seen_ips.add(ip)
 
-    return unique_ips
+def main(argv):
+    path = argv[1] if len(argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "badip.txt")
+    path = os.path.realpath(path)              # a symlinked list is cleaned where it really lives
+    # surrogateescape: bytes that are not UTF-8 (a Latin-1 comment, say) are written back unchanged
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as fh:
+        kept, duplicates, invalid = clean(fh)
+    if not duplicates and not invalid:
+        print("%s is already clean (%d lines)." % (path, len(kept)))
+        return 0
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+        fh.write("\n".join(kept) + "\n")
+    shutil.copymode(path, tmp)
+    os.replace(tmp, path)                      # never leaves a half-written list behind
+    print("%s: removed %d duplicates and %d invalid lines, kept %d." % (path, duplicates, invalid, len(kept)))
+    return 0
 
-script_directory = os.path.dirname(os.path.abspath(__file__))
-ip_file_path = os.path.join(script_directory, 'badip.txt')
 
-with open(ip_file_path, 'r') as file:
-    ip_addresses = [line.strip() for line in file]
-
-# Remove duplicates
-cleaned_ips = remove_duplicates(ip_addresses)
-
-# Update the file with the cleaned IPs
-with open(ip_file_path, 'w') as file:
-    for ip in cleaned_ips:
-        file.write(ip + '\n')
-
-print("Duplicate IPs removed, keeping one copy of each.")
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

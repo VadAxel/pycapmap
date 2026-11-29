@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pycapmap</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <header id="top">
+    <b>pycapmap</b><span id="file"></span><span id="counts"></span>
+    <span class="grow"></span>
+    <button id="open">open</button><button id="theme">auto</button>
+  </header>
+  <div id="bar">
+    <div id="fbox">
+      <span id="terms"></span>
+      <input id="q" spellcheck="false" autocomplete="off" aria-label="filter"
+             placeholder="ip:10.0.0.0/8 port:443,80 name:google ja4:t13d cc:RU bytes>1MB -is:noise ( a or b )">
+    </div>
+    <button id="clear" title="clear">&times;</button>
+    <button id="noise" class="chip" title="hide broadcast + discovery">noise</button>
+    <span id="lenses"></span>
+    <span class="grow"></span>
+    <span id="err"></span><span id="hits"></span>
+  </div>
+  <canvas id="tl"></canvas>
+  <div id="main">
+    <section id="mapbox">
+      <canvas id="map"></canvas>
+      <div id="mapctl"><input id="nodes" type="number" min="5" max="300" value="40" aria-label="hosts on map"><button id="fit">fit</button></div>
+    </section>
+    <div class="split v" id="split-map"></div>
+    <section id="tablebox">
+      <div id="tablehead">
+        <select id="group" aria-label="group by"></select>
+        <button id="cols">columns</button>
+        <div id="colmenu" hidden></div>
+      </div>
+      <div id="ghead"></div>
+      <div id="gbody"><div class="space"></div><div class="rows"></div></div>
+    </section>
+  </div>
+  <div class="split h" id="split-detail" hidden></div>
+  <section id="detail" hidden>
+    <div id="dhead">
+      <span id="dtitle"></span><span id="dfp"></span>
+      <span class="grow"></span>
+      <button id="dmode">stream</button><button id="dclose">&times;</button>
+    </div>
+    <div id="dbody">
+      <div id="plist"><div class="space"></div><div class="rows"></div></div>
+      <div id="ptree"></div>
+      <div id="phex"></div>
+    </div>
+    <div id="stream" hidden>
+      <div id="sbar"><button id="shex">hex</button><span id="sinfo"></span></div>
+      <div id="sbody"></div>
+    </div>
+  </section>
+</div>
+<div id="overlay" hidden>
+  <div id="dialog">
+    <div id="progress" hidden><div id="pstage"></div><div id="pbar"><i></i></div><div id="pnum"></div><button id="pcancel">cancel</button></div>
+    <div id="picker" hidden>
+      <input id="path" spellcheck="false" autocomplete="off" aria-label="path">
+      <div id="lserr"></div>
+      <div id="ls"></div>
+    </div>
+  </div>
+</div>
+<div id="ctx" hidden></div>
+<div id="tip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

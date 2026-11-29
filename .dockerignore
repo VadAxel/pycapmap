@@ -1,0 +1,9 @@
+.git
+.claude
+core/target
+tests
+images
+pycapmap-output
+**/__pycache__
+*.pcap
+*.pcapng

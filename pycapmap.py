@@ -1,42 +1,15 @@
-########################################
-# imports
-########################################
+#!/usr/bin/env python3
+"""pycapmap - create a nice map from a pcap.
 
-import networkx as nx
-import matplotlib.pyplot as plt
-from py_func.packet_size_func import *
-from py_func.draw_func import *
-from py_func.graph_func import * 
-from py_func.start import *
+    python pycapmap.py [capture]
+"""
 
-########################################
-# config
-########################################
+import sys
 
-protocols = {}
-file_count = 0
-source_ips = {}
-dest_ips = {}
-source_ports = {}
-dest_ports = {}
-conversation_lengths = {}
+if sys.version_info < (3, 8):
+    sys.exit("pycapmap needs Python 3.8 or newer.")
 
-capture = start.capture
+from py_func.cli import main
 
-########################################
-# main
-########################################
-
-main_func(capture, file_count, conversation_lengths)
-
-########################################
-# graph
-########################################
-
-G, incoming_edges, outgoing_edges = graph_func(source_ips, dest_ips, conversation_lengths)
-
-########################################
-# draw map
-########################################
-
-draw_func(G, incoming_edges, outgoing_edges)
+if __name__ == "__main__":
+    sys.exit(main())
