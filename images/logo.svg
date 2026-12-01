@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 6 512 512" role="img" aria-label="trawl">
+  <title>trawl</title>
+  <circle cx="256" cy="262" r="204" fill="#1f5d66"/>
+  <path d="M110 232C100 150 170 86 270 86C204 106 144 154 110 232Z" fill="#bfe4de"/>
+  <g fill="none" stroke="#f7cdae" stroke-linecap="round">
+    <path d="M42 334L160 302" stroke-width="10"/>
+    <path d="M160 302L302 262" stroke-width="18"/>
+    <path d="M302 262L238 160" stroke-width="8"/>
+    <path d="M302 262L470 224" stroke-width="12"/>
+    <path d="M302 262L342 392" stroke-width="6"/>
+  </g>
+  <g stroke="#1f5d66" stroke-width="6">
+    <circle cx="160" cy="302" r="30" fill="#f6b48a"/>
+    <circle cx="238" cy="160" r="22" fill="#9a7fb8"/>
+    <circle cx="342" cy="392" r="17" fill="#9a7fb8"/>
+    <circle cx="302" cy="262" r="52" fill="#ee8a3d"/>
+  </g>
+  <circle cx="42" cy="334" r="18" fill="#e57f35"/>
+  <circle cx="470" cy="224" r="20" fill="#f2a66f"/>
+</svg>

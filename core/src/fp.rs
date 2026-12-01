@@ -1,8 +1,7 @@
 //! JA3, JA3S, JA4, JA4S, JA4H, JA4X, JA4T/JA4TS, JA4SSH.
-//! Mirrors py_func/fingerprint.py line for line; keep the two in step.
+//! Mirrors py_func/fingerprint.py; keep the two in step.
 
 use crate::hash::{hex, md5_hex, sha256_hex};
-use std::collections::BTreeMap;
 
 pub const ZERO12: &str = "000000000000";
 
@@ -143,8 +142,9 @@ fn put8s(out: &mut Vec<u8>, v: &[u8]) {
 
 impl ClientHello {
     /// Everything JA3 and JA4 depend on (the server name itself is not part of either).
-    pub fn key(&self, out: &mut Vec<u8>) {
+    pub fn key(&self, quic: bool, out: &mut Vec<u8>) {
         out.clear();
+        out.push(quic as u8);
         out.extend_from_slice(&self.ver.to_le_bytes());
         out.push(self.has_sni as u8);
         put16s(out, &self.ciphers);
@@ -156,8 +156,8 @@ impl ClientHello {
         put8s(out, &self.alpn);
     }
 
-    /// (JA3, JA4)
-    pub fn prints(&self) -> (String, String) {
+    /// (JA3, JA4); `quic`: the hello came in QUIC, not over TCP
+    pub fn prints(&self, quic: bool) -> (String, String) {
         let ja3_raw = format!(
             "{},{},{},{},{}",
             self.ver,
@@ -168,7 +168,8 @@ impl ClientHello {
         );
         let version = self.vers.iter().copied().max().unwrap_or(self.ver);
         let a = format!(
-            "t{}{}{:02}{:02}{}",
+            "{}{}{}{:02}{:02}{}",
+            if quic { "q" } else { "t" },
             tls_version(version),
             if self.has_sni { "d" } else { "i" },
             self.ciphers.len().min(99),
@@ -287,8 +288,9 @@ pub struct ServerHello {
 }
 
 impl ServerHello {
-    pub fn key(&self, out: &mut Vec<u8>) {
+    pub fn key(&self, quic: bool, out: &mut Vec<u8>) {
         out.clear();
+        out.push(quic as u8);
         out.extend_from_slice(&self.ver.to_le_bytes());
         out.extend_from_slice(&self.cipher.to_le_bytes());
         out.extend_from_slice(&self.version.to_le_bytes());
@@ -297,10 +299,16 @@ impl ServerHello {
     }
 
     /// (JA3S, JA4S)
-    pub fn prints(&self) -> (String, String) {
+    pub fn prints(&self, quic: bool) -> (String, String) {
         let ja3s_raw = format!("{},{},{}", self.ver, self.cipher, join_dec(&self.exts, "-"));
         let es = join_hex4(&self.exts);
-        let a = format!("t{}{:02}{}", tls_version(self.version), self.exts.len().min(99), alpn_code(&self.alpn));
+        let a = format!(
+            "{}{}{:02}{}",
+            if quic { "q" } else { "t" },
+            tls_version(self.version),
+            self.exts.len().min(99),
+            alpn_code(&self.alpn)
+        );
         (md5_hex(ja3s_raw.as_bytes()), format!("{}_{:04x}_{}", a, self.cipher, sha12(es.as_bytes())))
     }
 }
@@ -385,16 +393,17 @@ fn name_oids(b: &[u8], mut p: usize, end: usize) -> Vec<String> {
     out
 }
 
-/// X.509 certificate (DER) -> JA4X, or "" if it cannot be walked.
-pub fn ja4x(d: &[u8]) -> String {
+/// X.509 certificate (DER) -> (the SEQUENCEs of its body, extension OIDs).
+#[allow(clippy::type_complexity)]
+fn cert(d: &[u8]) -> Option<(Vec<(u8, usize, usize)>, Vec<String>)> {
     let n = d.len();
-    let Some(cert) = der(d, 0, n) else { return String::new() };
-    if cert.0 != 0x30 {
-        return String::new();
+    let c = der(d, 0, n)?;
+    if c.0 != 0x30 {
+        return None;
     }
-    let Some(tbs) = der(d, cert.1, cert.2) else { return String::new() };
+    let tbs = der(d, c.1, c.2)?;
     if tbs.0 != 0x30 {
-        return String::new();
+        return None;
     }
     let (mut p, end) = (tbs.1, tbs.2);
     let mut seqs: Vec<(u8, usize, usize)> = Vec::new();
@@ -420,16 +429,25 @@ pub fn ja4x(d: &[u8]) -> String {
         p = e.2;
     }
     if seqs.len() < 4 {
-        return String::new();
+        // signature, issuer, validity, subject
+        return None;
     }
+    Some((seqs, exts))
+}
+
+/// X.509 certificate (DER) -> (JA4X or "" if it cannot be walked, it names itself as its issuer).
+pub fn ja4x(d: &[u8]) -> (String, bool) {
+    let Some((seqs, exts)) = cert(d) else { return (String::new(), false) };
     let issuer = name_oids(d, seqs[1].1, seqs[1].2);
     let subject = name_oids(d, seqs[3].1, seqs[3].2);
-    format!(
+    let text = format!(
         "{}_{}_{}",
         sha12(issuer.join(",").as_bytes()),
         sha12(subject.join(",").as_bytes()),
         sha12(exts.join(",").as_bytes())
-    )
+    );
+    let own = seqs[1].2 > seqs[1].1 && d[seqs[1].1..seqs[1].2] == d[seqs[3].1..seqs[3].2];
+    (text, own)
 }
 
 fn split_seq<'a>(data: &'a [u8], sep: &[u8]) -> Vec<&'a [u8]> {
@@ -483,8 +501,9 @@ pub struct HttpRequest {
     pub host: String,
 }
 
-/// Request line + headers -> JA4H and the Host name.
-pub fn http_request(head: &[u8]) -> Option<HttpRequest> {
+/// Request line + headers -> JA4H and the Host name.  `seen` remembers the hash of header-name
+/// lists, which are the same for every request a program makes.
+pub fn http_request(head: &[u8], seen: &mut Vec<(Vec<u8>, String)>) -> Option<HttpRequest> {
     let lines = split_seq(head, b"\r\n");
     let req: Vec<&[u8]> = lines[0].split(|c| *c == b' ').collect();
     if req.len() < 3 {
@@ -505,8 +524,7 @@ pub fn http_request(head: &[u8]) -> Option<HttpRequest> {
         };
         let name = &line[..i];
         let value = strip(&line[i + 1..]);
-        let up = name.to_ascii_uppercase();
-        if up == b"COOKIE" {
+        if name.eq_ignore_ascii_case(b"COOKIE") {
             cookie = true;
             for piece in value.split(|c| *c == b';') {
                 let piece = strip(piece);
@@ -514,17 +532,17 @@ pub fn http_request(head: &[u8]) -> Option<HttpRequest> {
                     cookies.push(piece);
                 }
             }
-        } else if up == b"REFERER" {
+        } else if name.eq_ignore_ascii_case(b"REFERER") {
             referer = true;
         } else {
             names.push(name);
-            if up == b"ACCEPT-LANGUAGE" {
+            if name.eq_ignore_ascii_case(b"ACCEPT-LANGUAGE") {
                 let first = value.split(|c| *c == b',').next().unwrap_or(&[]);
                 let mut tag: Vec<u8> = first.iter().map(|c| c.to_ascii_lowercase()).filter(|c| *c != b'-').collect();
                 tag.extend_from_slice(b"0000");
                 tag.truncate(4);
                 lang = printable(&tag);
-            } else if up == b"HOST" {
+            } else if name.eq_ignore_ascii_case(b"HOST") {
                 let mut h = value;
                 if let Some(k) = h.iter().rposition(|c| *c == b':') {
                     if k > 0 && !h.starts_with(b"[") {
@@ -566,14 +584,20 @@ pub fn http_request(head: &[u8]) -> Option<HttpRequest> {
     cookies.sort_unstable();
     let mut cnames: Vec<&[u8]> = cookies.iter().map(|c| c.split(|x| *x == b'=').next().unwrap_or(&[])).collect();
     cnames.sort_unstable();
+    let joined = join_bytes(&names);
+    let at = match seen.iter().position(|e| e.0 == joined) {
+        Some(at) => at,
+        None => {
+            if seen.len() >= 64 {
+                seen.remove(0);
+            }
+            let hash = sha12(&joined);
+            seen.push((joined, hash));
+            seen.len() - 1
+        }
+    };
     Some(HttpRequest {
-        ja4h: format!(
-            "{}_{}_{}_{}",
-            a,
-            sha12(&join_bytes(&names)),
-            sha12(&join_bytes(&cnames)),
-            sha12(&join_bytes(&cookies))
-        ),
+        ja4h: format!("{}_{}_{}_{}", a, seen[at].1, sha12(&join_bytes(&cnames)), sha12(&join_bytes(&cookies))),
         host,
     })
 }
@@ -619,17 +643,18 @@ pub fn ja4t(buf: &[u8], l4: usize, end: usize) -> String {
 }
 
 /// Most common key; smallest wins a tie; 0 for nothing.
-pub fn mode(hist: &BTreeMap<usize, u64>) -> usize {
-    let (mut best, mut top) = (0usize, 0u64);
-    for (k, v) in hist {
-        if *v > top {
-            best = *k;
-            top = *v;
+/// Most common length of (length, count) pairs; the smallest wins a tie; 0 for nothing.
+pub fn mode(hist: &[(u32, u32)]) -> u32 {
+    let (mut best, mut top) = (0u32, 0u32);
+    for &(k, v) in hist {
+        if v > top || (v == top && v != 0 && k < best) {
+            best = k;
+            top = v;
         }
     }
     best
 }
 
-pub fn ja4ssh(hc: &BTreeMap<usize, u64>, hs: &BTreeMap<usize, u64>, nc: u64, ns: u64, ac: u64, as_: u64) -> String {
+pub fn ja4ssh(hc: &[(u32, u32)], hs: &[(u32, u32)], nc: u64, ns: u64, ac: u64, as_: u64) -> String {
     format!("c{}s{}_c{}s{}_c{}s{}", mode(hc), mode(hs), nc, ns, ac, as_)
 }

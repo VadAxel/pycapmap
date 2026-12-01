@@ -64,8 +64,8 @@ def _u16s(d, start, stop):
     return [(d[i] << 8) | d[i + 1] for i in range(start, stop - 1, 2)]
 
 
-def client_hello(b):
-    """ClientHello body -> dict(ja3, ja4, sni, ja3_raw, ja4_raw) or None."""
+def client_hello(b, quic=False):
+    """ClientHello body -> dict(ja3, ja4, sni, ja3_raw, ja4_raw) or None.  ``quic``: it came in QUIC, not TCP."""
     n = len(b)
     if n < 35:
         return None
@@ -122,7 +122,7 @@ def client_hello(b):
     ja3_raw = "%d,%s,%s,%s,%s" % (ver, "-".join(map(str, ciphers)), "-".join(map(str, exts)),
                                   "-".join(map(str, curves)), "-".join(map(str, pfs)))
     version = max(vers) if vers else ver
-    a = "t%s%s%02d%02d%s" % (TLS_VERSIONS.get(version, "00"), "d" if has_sni else "i",
+    a = "%s%s%s%02d%02d%s" % ("q" if quic else "t", TLS_VERSIONS.get(version, "00"), "d" if has_sni else "i",
                              min(99, len(ciphers)), min(99, len(exts)), alpn_code(alpn))
     cs = ",".join("%04x" % c for c in sorted(ciphers))
     es = ",".join("%04x" % e for e in sorted(e for e in exts if e != 0 and e != 16))
@@ -132,7 +132,7 @@ def client_hello(b):
             "ja4_raw": "%s_%s_%s" % (a, cs, es), "sni": sni}
 
 
-def server_hello(b):
+def server_hello(b, quic=False):
     """ServerHello body -> dict(ja3s, ja4s, version, ja3s_raw, ja4s_raw) or None."""
     n = len(b)
     if n < 35:
@@ -164,7 +164,7 @@ def server_hello(b):
                 alpn = d[3:3 + d[2]]
     ja3s_raw = "%d,%d,%s" % (ver, cipher, "-".join(map(str, exts)))
     es = ",".join("%04x" % e for e in exts)
-    a = "t%s%02d%s" % (TLS_VERSIONS.get(version, "00"), min(99, len(exts)), alpn_code(alpn))
+    a = "%s%s%02d%s" % ("q" if quic else "t", TLS_VERSIONS.get(version, "00"), min(99, len(exts)), alpn_code(alpn))
     return {"ja3s": md5(ja3s_raw), "ja3s_raw": ja3s_raw, "ja4s": "%s_%04x_%s" % (a, cipher, sha12(es)),
             "ja4s_raw": "%s_%04x_%s" % (a, cipher, es), "version": version}
 
@@ -206,15 +206,15 @@ def _name_oids(b, p, end):
     return out
 
 
-def ja4x(der):
-    """X.509 certificate (DER) -> JA4X, or '' if it cannot be walked."""
+def _cert(der):
+    """X.509 certificate (DER) -> (the SEQUENCEs of its body, extension OIDs) or None."""
     n = len(der)
     cert = _der(der, 0, n)
     if cert is None or cert[0] != 0x30:
-        return ""
+        return None
     tbs = _der(der, cert[1], cert[2])
     if tbs is None or tbs[0] != 0x30:
-        return ""
+        return None
     p, end = tbs[1], tbs[2]
     seqs = []
     exts = []
@@ -238,10 +238,28 @@ def ja4x(der):
                     q = x[2]
         p = e[2]
     if len(seqs) < 4:                      # signature, issuer, validity, subject
+        return None
+    return seqs, exts
+
+
+def ja4x(der):
+    """X.509 certificate (DER) -> JA4X, or '' if it cannot be walked."""
+    got = _cert(der)
+    if got is None:
         return ""
+    seqs, exts = got
     issuer = _name_oids(der, seqs[1][1], seqs[1][2])
     subject = _name_oids(der, seqs[3][1], seqs[3][2])
     return "%s_%s_%s" % (sha12(",".join(issuer)), sha12(",".join(subject)), sha12(",".join(exts)))
+
+
+def self_issued(der):
+    """True if the certificate names itself as its issuer."""
+    got = _cert(der)
+    if got is None:
+        return False
+    seqs = got[0]
+    return seqs[1][2] > seqs[1][1] and der[seqs[1][1]:seqs[1][2]] == der[seqs[3][1]:seqs[3][2]]
 
 
 def http_request(head):

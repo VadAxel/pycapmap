@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 560" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">How a capture moves through trawl</title>
+  <desc id="d">A capture file is scanned once, by the Rust core or by the same code in Python, into a scan folder of columns and a packet index. The Python session, server and page work from that folder. Search and compare are extra passes over the capture. Decoding and extraction read single streams from the capture when one is opened.</desc>
+  <style>
+    .h { font-size: 14px; font-weight: 600; }
+    .s { font-size: 12px; }
+    .on-dark { fill: #ffffff; }
+    .on-dark.s { fill: #d7e6e8; }
+    .on-warm { fill: #3a1d05; }
+    .on-warm.s { fill: #5a300c; }
+    .line { fill: none; stroke: #7d8590; stroke-width: 1.5; }
+    .note { fill: #57606a; font-size: 12px; }
+    @media (prefers-color-scheme: dark) { .note { fill: #adb5bd; } }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect x="220" y="30" width="240" height="56" rx="8" fill="#5b6470"/>
+  <text class="h on-dark" x="340" y="54" text-anchor="middle">Capture file</text>
+  <text class="s on-dark" x="340" y="72" text-anchor="middle">pcap, pcapng, compressed</text>
+  <line class="line" x1="340" y1="90" x2="340" y2="124" marker-end="url(#a)"/>
+
+  <rect x="220" y="130" width="240" height="56" rx="8" fill="#ee8a3d"/>
+  <text class="h on-warm" x="340" y="154" text-anchor="middle">Scan</text>
+  <text class="s on-warm" x="340" y="172" text-anchor="middle">One read of every packet</text>
+  <line class="line" x1="340" y1="190" x2="340" y2="224" marker-end="url(#a)"/>
+
+  <rect x="220" y="230" width="240" height="56" rx="8" fill="#5b6470"/>
+  <text class="h on-dark" x="340" y="254" text-anchor="middle">Scan folder (cache)</text>
+  <text class="s on-dark" x="340" y="272" text-anchor="middle">Columns and packet index</text>
+  <line class="line" x1="340" y1="290" x2="340" y2="324" marker-end="url(#a)"/>
+
+  <rect x="220" y="330" width="240" height="56" rx="8" fill="#1f5d66"/>
+  <text class="h on-dark" x="340" y="354" text-anchor="middle">Session</text>
+  <text class="s on-dark" x="340" y="372" text-anchor="middle">Filter, lenses, groups</text>
+  <line class="line" x1="340" y1="390" x2="340" y2="424" marker-end="url(#a)"/>
+
+  <rect x="220" y="430" width="240" height="56" rx="8" fill="#1f5d66"/>
+  <text class="h on-dark" x="340" y="454" text-anchor="middle">Local server</text>
+  <text class="s on-dark" x="340" y="472" text-anchor="middle">Answers the page and MCP</text>
+
+  <path class="line" d="M464 58 L565 58 L565 124" marker-end="url(#a)"/>
+  <rect x="490" y="130" width="150" height="56" rx="8" fill="#ee8a3d"/>
+  <text class="h on-warm" x="565" y="154" text-anchor="middle">Search, compare</text>
+  <text class="s on-warm" x="565" y="172" text-anchor="middle">Extra passes, cached</text>
+  <path class="line" d="M565 190 L565 258 L466 258" marker-end="url(#a)"/>
+
+  <path class="line" d="M216 58 L115 58 L115 324" marker-end="url(#a)"/>
+  <rect x="40" y="330" width="150" height="56" rx="8" fill="#1f5d66"/>
+  <text class="h on-dark" x="115" y="354" text-anchor="middle">Decode, extract</text>
+  <text class="s on-dark" x="115" y="372" text-anchor="middle">One stream, on click</text>
+  <path class="line" d="M115 390 L115 458 L214 458" marker-end="url(#a)"/>
+
+  <rect x="60" y="520" width="14" height="14" rx="3" fill="#ee8a3d"/>
+  <text class="note" x="82" y="531">Rust core, or the same in Python</text>
+  <rect x="330" y="520" width="14" height="14" rx="3" fill="#1f5d66"/>
+  <text class="note" x="352" y="531">Python</text>
+  <rect x="440" y="520" width="14" height="14" rx="3" fill="#5b6470"/>
+  <text class="note" x="462" y="531">Files on disk</text>
+</svg>

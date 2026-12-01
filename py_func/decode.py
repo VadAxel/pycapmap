@@ -11,8 +11,9 @@ import socket
 import struct
 import threading
 
+from . import detect, engine_py, x509
 from . import fingerprint as fp
-from .proto import ETHERTYPES, IP_PROTOCOLS, LINKTYPES, service
+from .proto import APP_NAMES, APPS, ETHERTYPES, IP_PROTOCOLS, LINKTYPES, service
 
 MAX_FRAME = 1 << 18
 _FLAGS = ((0x01, "FIN"), (0x02, "SYN"), (0x04, "RST"), (0x08, "PSH"), (0x10, "ACK"), (0x20, "URG"),
@@ -37,6 +38,20 @@ _ICMP6 = {1: "Destination unreachable", 2: "Packet too big", 3: "Time exceeded",
           129: "Echo reply", 133: "Router solicitation", 134: "Router advertisement", 135: "Neighbor solicitation",
           136: "Neighbor advertisement", 143: "MLDv2 report"}
 _HTTP = (b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ", b"TRACE ", b"HTTP/")
+_TEXT = frozenset(("smtp", "ftp", "pop3", "imap", "irc", "sip", "rtsp", "ssdp", "syslog", "redis", "rsync", "xmpp",
+                   "stratum", "git"))
+_SSH_MSG = {1: "Disconnect", 2: "Ignore", 5: "Service request", 6: "Service accept", 20: "Key exchange init",
+            21: "New keys", 30: "Key exchange (client)", 31: "Key exchange (server)", 32: "Key exchange 32",
+            33: "Key exchange 33", 34: "Key exchange 34"}
+_SSH_LISTS = ("kex", "host key", "cipher c>s", "cipher s>c", "mac c>s", "mac s>c", "compression c>s",
+              "compression s>c", "languages c>s", "languages s>c")
+_DHCP_TYPES = {1: "DISCOVER", 2: "OFFER", 3: "REQUEST", 4: "DECLINE", 5: "ACK", 6: "NAK", 7: "RELEASE", 8: "INFORM"}
+_DHCP_OPTS = {1: "Subnet mask", 3: "Router", 6: "DNS", 12: "Host name", 15: "Domain", 50: "Requested address",
+              51: "Lease", 53: "Type", 54: "Server", 55: "Parameter list", 60: "Vendor class", 61: "Client id",
+              81: "FQDN"}
+_TUNNELS = {"etherip": "EtherIP", "teredo": "Teredo", "geneve": "Geneve", "ipip": "IP in IP", "6in4": "IPv6 in IPv4",
+            "4in6": "IPv4 in IPv6", "6in6": "IPv6 in IPv6", "mpls": "MPLS in IP"}
+_SC = engine_py.Scanner(16)                 # for its tunnel rules: the decode must open what the scan opened
 
 
 def _mac(b):
@@ -93,9 +108,9 @@ class PacketReader:
             if btype == 6:
                 lt, mult, offs = ifs[a]
                 return ((b << 32 | c) * mult + offs, max(wl, cap), lt, fh.read(min(cap, blen - 32, MAX_FRAME)))
-            if btype == 3:
+            if btype == 3:                                   # no time of its own
                 fh.seek(off + 12)
-                return 0.0, a, ifs[0][0], fh.read(min(a, blen - 16, MAX_FRAME))
+                return None, a, ifs[0][0], fh.read(min(a, blen - 16, MAX_FRAME))
             ifid, _, t_hi, t_lo, cap, wl = struct.unpack(e + "HHIIII", head[8:])
             lt, mult, offs = ifs[ifid]
             return (t_hi << 32 | t_lo) * mult + offs, max(wl, cap), lt, fh.read(min(cap, blen - 32, MAX_FRAME))
@@ -106,9 +121,12 @@ class PacketReader:
 class Frame:
     """What the layers of one frame are and where they start."""
 
-    def __init__(self, d, lt):
+    def __init__(self, d, lt, snap=False, app=""):
         self.d = d
         self.lt = lt
+        self.snap = snap
+        self.app = app                      # what the scan called the flow
+        self.depth = 0
         self.tree = []
         self.info = ""
         self.src = self.dst = ""
@@ -132,33 +150,10 @@ class Frame:
                 return
             et = _u16(d, 12)
             self.src, self.dst = _mac(d[6:12]), _mac(d[0:6])
-            node = ["Ethernet", "%s → %s" % (self.src, self.dst), 0, 14,
-                    [["Destination", self.dst, 0, 6, []], ["Source", self.src, 6, 6, []],
-                     ["Type", "0x%04x %s" % (et, ETHERTYPES.get(et, "")), 12, 2, []]]]
-            self.tree.append(node)
+            self.tree.append(["Ethernet", "%s → %s" % (self.src, self.dst), 0, 14,
+                              [["Destination", self.dst, 0, 6, []], ["Source", self.src, 6, 6, []],
+                               ["Type", "0x%04x %s" % (et, ETHERTYPES.get(et, "")), 12, 2, []]]])
             p = 14
-            while et in (0x8100, 0x88A8, 0x9100, 0x9200) and n - p >= 4:
-                tci = _u16(d, p)
-                et = _u16(d, p + 2)
-                self.tree.append(["VLAN", str(tci & 0x0FFF), p, 4,
-                                  [["Priority", str(tci >> 13), p, 1, []], ["ID", str(tci & 0x0FFF), p, 2, []],
-                                   ["Type", "0x%04x" % et, p + 2, 2, []]]])
-                p += 4
-            if et == 0x8864 and n - p >= 8:
-                ppp = _u16(d, p + 6)
-                self.tree.append(["PPPoE", "session 0x%04x" % _u16(d, p + 2), p, 8, []])
-                p += 8
-                et = 0x0800 if ppp == 0x21 else 0x86DD if ppp == 0x57 else 0
-            elif et in (0x8847, 0x8848):
-                start = p
-                labels = []
-                while n - p >= 4:
-                    labels.append(str(_u32(d, p) >> 12))
-                    p += 4
-                    if d[p - 2] & 1:
-                        break
-                self.tree.append(["MPLS", " / ".join(labels), start, p - start, []])
-                et = 0x0800 if p < n and d[p] >> 4 == 4 else 0x86DD if p < n and d[p] >> 4 == 6 else 0
         elif lt == 113:
             et = _u16(d, 14)
             self.tree.append(["Linux cooked", "", 0, 16, [["Protocol", "0x%04x" % et, 14, 2, []]]])
@@ -177,19 +172,61 @@ class Frame:
             if lt == 127:
                 p = d[2] | (d[3] << 8)
                 self.tree.append(["Radiotap", "%d bytes" % p, 0, p, []])
-            fc0, fc1 = d[p], d[p + 1]
-            kind = ("Management", "Control", "Data", "Extension")[(fc0 >> 2) & 3]
-            hl = 24 + (6 if fc1 & 3 == 3 else 0) + (2 if fc0 >> 4 & 8 else 0) + (4 if fc0 >> 4 & 8 and fc1 & 0x80 else 0)
-            self.tree.append(["802.11", "%s, subtype %d%s" % (kind, fc0 >> 4, ", protected" if fc1 & 0x40 else ""),
-                              p, min(hl, n - p), []])
-            self.info = "802.11 " + kind
-            if kind != "Data" or fc1 & 0x40 or fc0 >> 4 & 4 or bytes(d[p + hl:p + hl + 3]) != b"\xaa\xaa\x03":
+            got = self._wlan(p)
+            if got is None:
                 return
-            et = _u16(d, p + hl + 6)
-            p += hl + 8
+            et, p = got
         else:
             self.info = LINKTYPES.get(lt, "link type %d" % lt)
             return
+        self._ether(et, p)
+
+    def _wlan(self, p):
+        d, n = self.d, len(self.d)
+        fc0, fc1 = d[p], d[p + 1]
+        kind = ("Management", "Control", "Data", "Extension")[(fc0 >> 2) & 3]
+        hl = 24 + (6 if fc1 & 3 == 3 else 0) + (2 if fc0 >> 4 & 8 else 0) + (4 if fc0 >> 4 & 8 and fc1 & 0x80 else 0)
+        self.tree.append(["802.11", "%s, subtype %d%s" % (kind, fc0 >> 4, ", protected" if fc1 & 0x40 else ""),
+                          p, min(hl, n - p), []])
+        self.info = "802.11 " + kind
+        if kind != "Data" or fc1 & 0x40 or fc0 >> 4 & 4 or bytes(d[p + hl:p + hl + 3]) != b"\xaa\xaa\x03":
+            return None
+        return _u16(d, p + hl + 6), p + hl + 8
+
+    def _ether(self, et, p):
+        """What follows an Ethernet type field: tags and shims, then IP."""
+        d, n = self.d, len(self.d)
+        while True:
+            if et in (0x8100, 0x88A8, 0x9100, 0x9200) and n - p >= 4:
+                tci = _u16(d, p)
+                et = _u16(d, p + 2)
+                self.tree.append(["VLAN", str(tci & 0x0FFF), p, 4,
+                                  [["Priority", str(tci >> 13), p, 1, []], ["ID", str(tci & 0x0FFF), p, 2, []],
+                                   ["Type", "0x%04x" % et, p + 2, 2, []]]])
+                p += 4
+            elif et == 0x8864 and n - p >= 8:
+                ppp = _u16(d, p + 6)
+                self.tree.append(["PPPoE", "session 0x%04x" % _u16(d, p + 2), p, 8, []])
+                p += 8
+                et = 0x0800 if ppp == 0x21 else 0x86DD if ppp == 0x57 else 0
+            elif et in (0x8847, 0x8848):
+                start = p
+                labels = []
+                while n - p >= 4:
+                    labels.append(str(_u32(d, p) >> 12))
+                    p += 4
+                    if d[p - 2] & 1:
+                        break
+                self.tree.append(["MPLS", " / ".join(labels), start, p - start, []])
+                et = 0x0800 if p < n and d[p] >> 4 == 4 else 0x86DD if p < n and d[p] >> 4 == 6 else 0
+            elif et == 0x88E7 and n - p >= 18:
+                self.tree.append(["PBB", "service %d" % (_u32(d, p) & 0xFFFFFF), p, 18,
+                                  [["Destination", _mac(d[p + 4:p + 10]), p + 4, 6, []],
+                                   ["Source", _mac(d[p + 10:p + 16]), p + 10, 6, []]]])
+                et = _u16(d, p + 16)
+                p += 18
+            else:
+                break
         if et == 0x0800:
             self._ipv4(p)
         elif et == 0x86DD:
@@ -201,6 +238,27 @@ class Frame:
             self.info = self.proto
             if n > p:
                 self.tree.append(["Data", "%d bytes" % (n - p), p, n - p, []])
+
+    def _tunnel(self, got, start):
+        """``got`` is what the scan's tunnel rules returned for the bytes at ``start``: go inside if it holds."""
+        d, n = self.d, len(self.d)
+        if got is None or self.depth >= engine_py.TUNNEL_DEPTH:
+            return False
+        et, p, text = got
+        if et == 0x0800:
+            if n - p < 20 or d[p] >> 4 != 4 or d[p] & 15 < 5:
+                return False
+            tot = _u16(d, p + 2)
+            if tot and not self.snap and (tot < 20 or tot > n - p):
+                return False
+        elif et == 0x86DD:
+            if n - p < 40 or d[p] >> 4 != 6 or (not self.snap and _u16(d, p + 4) > n - p - 40):
+                return False
+        name, _, ident = (text or "mpls in ip").partition(" ")
+        self.tree.append([_TUNNELS.get(name, name.upper()), ident, start, p - start, []])
+        self.depth += 1
+        self._ether(et, p)
+        return True
 
     def _arp(self, p):
         d = self.d
@@ -240,7 +298,12 @@ class Frame:
             self.proto = IP_PROTOCOLS.get(proto, str(proto))
             self.info = "fragment, offset %d" % ((ff & 0x1FFF) * 8)
             return
-        self._l4(proto, p + ihl)
+        q = p + ihl
+        if proto == 51 and len(d) - q >= 12:
+            ln = (d[q + 1] + 2) << 2
+            self.tree.append(["Authentication header", "spi 0x%08x" % _u32(d, q + 4), q, ln, []])
+            proto, q = d[q], q + ln
+        self._l4(proto, q, 4)
 
     def _ipv6(self, p):
         d = self.d
@@ -264,6 +327,10 @@ class Frame:
                 ln = (d[q + 1] + 1) << 3
                 self.tree.append(["Extension header", str(nh), q, ln, []])
                 nh, q = d[q], q + ln
+            elif nh == 51 and len(d) - q >= 8:
+                ln = (d[q + 1] + 2) << 2
+                self.tree.append(["Authentication header", "spi 0x%08x" % _u32(d, q + 4), q, ln, []])
+                nh, q = d[q], q + ln
             elif nh == 44 and len(d) - q >= 8:
                 off = _u16(d, q + 2) >> 3
                 self.tree.append(["Fragment header", "offset %d" % (off * 8), q, 8, []])
@@ -274,11 +341,24 @@ class Frame:
                     return
             else:
                 break
-        self._l4(nh, q)
+        self._l4(nh, q, 6)
 
-    def _l4(self, proto, p):
+    def _l4(self, proto, p, fam):
         d, end = self.d, self.end
         self.proto = IP_PROTOCOLS.get(proto, "ip/%d" % proto)
+        if proto in engine_py._IP_TUN and self._tunnel(_SC.ip_tunnel(proto, fam, d, p, len(d)), p):
+            return
+        if proto == 17 and len(d) - p >= 8:
+            k = engine_py._UDP_TUN.get(_u16(d, p + 2))
+            to = k is not None
+            if not to:
+                k = engine_py._UDP_TUN.get(_u16(d, p))
+            if k is not None:
+                mark = len(self.tree)
+                self.tree.append(["UDP", "%d → %d" % (_u16(d, p), _u16(d, p + 2)), p, 8, []])
+                if self._tunnel(_SC.udp_tunnel(k, to, d, p + 8, len(d)), p + 8):
+                    return
+                del self.tree[mark:]
         if proto == 6 and end - p >= 20:
             self.l4 = "tcp"
             self.sport, self.dport = _u16(d, p), _u16(d, p + 2)
@@ -350,23 +430,178 @@ class Frame:
     def _app(self, p, tcp):
         d, end = self.d, self.end
         ports = (self.sport, self.dport)
+        app = self.app
         try:
             if not tcp and (53 in ports or 5353 in ports or 5355 in ports) and end - p >= 12:
                 return self._dns(p)
             if tcp and d[p] in (20, 21, 22, 23) and end - p >= 5 and d[p + 1] == 3 and d[p + 2] <= 4:
                 return self._tls(p)
             if tcp and bytes(d[p:p + 8]).startswith(_HTTP):
-                return self._http(p)
-            if tcp and bytes(d[p:p + 4]) == b"SSH-":
-                line = bytes(d[p:end]).split(b"\n")[0].strip().decode("latin-1")
-                self.proto = "SSH"
-                self.info = line
-                self.tree.append(["SSH", line, p, end - p, [["Banner", line, p, len(line), []]]])
+                self._http(p)
+                if app in ("rtsp", "sip"):
+                    self.proto = APP_NAMES[app]
                 return
+            if not app:
+                head = bytes(d[p:min(end, p + detect.HEAD)])
+                app = APPS[(detect.tcp if tcp else detect.udp)(head, end - p, self.sport, self.dport) & 0xFF]
+            if tcp and (app == "ssh" or bytes(d[p:p + 4]) == b"SSH-"):
+                return self._ssh(p)
+            if tcp and app == "dns" and end - p >= 14:
+                return self._dns(p + 2)
+            if app == "dhcp" and end - p >= 240:
+                return self._dhcp(p)
+            if app == "ntp" and end - p >= 48:
+                return self._ntp(p)
+            if app == "snmp":
+                return self._snmp(p)
+            if app == "quic":
+                return self._quic(p)
+            if app == "nbns" and end - p >= 50 and d[p + 12] == 32:
+                raw = bytes(((d[p + 13 + 2 * i] - 0x41) << 4 | (d[p + 14 + 2 * i] - 0x41)) & 0xFF for i in range(16))
+                self.proto = "NBNS"
+                self.info = "%s <%02x>" % (fp.printable(raw[:15].rstrip()), raw[15])
+                self.tree.append(["NetBIOS name", self.info, p, end - p, [["Name", self.info, p + 13, 32, []]]])
+                return
+            if app in _TEXT or (app == "telnet" and d[p] != 0xFF):
+                return self._text(p, APP_NAMES.get(app, app))
         except (IndexError, struct.error, ValueError):
             pass
-        name = service(6 if tcp else 17, self.dport) or service(6 if tcp else 17, self.sport)
+        name = APP_NAMES.get(app) or service(6 if tcp else 17, self.dport) or service(6 if tcp else 17, self.sport)
+        if app:
+            self.proto = APP_NAMES[app]
         self.tree.append([name or "Data", "%d bytes" % (end - p), p, end - p, []])
+
+    def _text(self, p, name):
+        """A line protocol: one node per line."""
+        d, end = self.d, self.end
+        raw = bytes(d[p:end])
+        if sum(1 for c in raw[:64] if 32 <= c < 127 or c in (9, 10, 13)) * 10 < min(len(raw), 64) * 8:
+            self.proto = name
+            self.tree.append([name, "%d bytes" % (end - p), p, end - p, []])
+            return
+        kids = []
+        q = p
+        for line in raw.split(b"\n")[:60]:
+            text = line.rstrip(b"\r").decode("latin-1")
+            if text:
+                kids.append(["Line", "".join(c if c.isprintable() else "." for c in text)[:400], q, len(line), []])
+            q += len(line) + 1
+        self.proto = name
+        self.info = kids[0][1][:120] if kids else ""
+        self.tree.append([name, self.info, p, end - p, kids])
+
+    def _ssh(self, p):
+        d, end = self.d, self.end
+        self.proto = "SSH"
+        if bytes(d[p:p + 4]) == b"SSH-":
+            line = bytes(d[p:end]).split(b"\n")[0].strip().decode("latin-1")
+            self.info = line
+            self.tree.append(["SSH", line, p, end - p, [["Banner", line, p, len(line), []]]])
+            return
+        ln = _u32(d, p) if end - p >= 6 else 0
+        if not 2 <= ln <= 35000 or d[p + 4] >= ln or d[p + 5] not in _SSH_MSG:
+            self.info = "encrypted, %d bytes" % (end - p)
+            self.tree.append(["SSH", self.info, p, end - p, []])
+            return
+        msg = d[p + 5]
+        self.info = _SSH_MSG[msg]
+        kids = [["Packet length", str(ln), p, 4, []], ["Padding", str(d[p + 4]), p + 4, 1, []],
+                ["Message", "%d %s" % (msg, _SSH_MSG[msg]), p + 5, 1, []]]
+        q = p + 6
+        if msg == 20:
+            kids.append(["Cookie", bytes(d[q:q + 16]).hex(), q, 16, []])
+            q += 16
+            for name in _SSH_LISTS:
+                if q + 4 > end:
+                    break
+                n = _u32(d, q)
+                kids.append([name, bytes(d[q + 4:min(end, q + 4 + n)]).decode("latin-1"), q, 4 + n, []])
+                q += 4 + n
+        elif msg in (31, 33) and q + 4 <= end:
+            n = _u32(d, q)
+            blob = bytes(d[q + 4:min(end, q + 4 + n)])
+            kind = blob[4:4 + _u32(blob, 0)].decode("latin-1") if len(blob) >= 4 else ""
+            kids.append(["Host key", kind, q, 4 + n, []])
+        self.tree.append(["SSH", self.info, p, end - p, kids])
+
+    def _dhcp(self, p):
+        d, end = self.d, self.end
+        self.proto = "DHCP"
+        kids = [["Op", "request" if d[p] == 1 else "reply", p, 1, []],
+                ["Transaction", "0x%08x" % _u32(d, p + 4), p + 4, 4, []],
+                ["Client address", _ip(d[p + 12:p + 16]), p + 12, 4, []],
+                ["Your address", _ip(d[p + 16:p + 20]), p + 16, 4, []],
+                ["Client MAC", _mac(d[p + 28:p + 34]), p + 28, 6, []]]
+        kind = ""
+        host = ""
+        q = p + 240
+        while q + 2 <= end and d[q] != 255:
+            if d[q] == 0:
+                q += 1
+                continue
+            code, ln = d[q], d[q + 1]
+            val = bytes(d[q + 2:q + 2 + ln])
+            if code == 53 and ln:
+                text = kind = _DHCP_TYPES.get(val[0], str(val[0]))
+            elif code in (1, 3, 6, 50, 54) and ln % 4 == 0:
+                text = ", ".join(_ip(val[i:i + 4]) for i in range(0, ln, 4))
+            elif code in (12, 15, 60):
+                text = fp.printable(val)
+                if code == 12:
+                    host = text
+            elif code == 51 and ln == 4:
+                text = "%d s" % _u32(val, 0)
+            elif code == 55:
+                text = " ".join(str(x) for x in val)
+            else:
+                text = val.hex()
+            kids.append([_DHCP_OPTS.get(code, "Option %d" % code), text, q, 2 + ln, []])
+            q += 2 + ln
+        self.info = " ".join(x for x in (kind, host) if x)
+        self.tree.append(["DHCP", self.info, p, end - p, kids])
+
+    def _ntp(self, p):
+        d = self.d
+        mode = ("reserved", "symmetric active", "symmetric passive", "client", "server", "broadcast", "control",
+                "private")[d[p] & 7]
+        self.proto = "NTP"
+        self.info = "v%d %s, stratum %d" % ((d[p] >> 3) & 7, mode, d[p + 1])
+        ref = bytes(d[p + 12:p + 16])
+        self.tree.append(["NTP", self.info, p, self.end - p, [
+            ["Version", str((d[p] >> 3) & 7), p, 1, []], ["Mode", mode, p, 1, []],
+            ["Stratum", str(d[p + 1]), p + 1, 1, []],
+            ["Reference", fp.printable(ref) if d[p + 1] < 2 else _ip(ref), p + 12, 4, []]]])
+
+    def _snmp(self, p):
+        d, end = self.d, self.end
+        h = p + 2 + (d[p + 1] & 0x7F if d[p + 1] & 0x80 else 0)
+        ver = d[h + 2]
+        self.proto = "SNMP"
+        kids = [["Version", {0: "1", 1: "2c", 3: "3"}.get(ver, str(ver)), h, 3, []]]
+        if d[h + 3] == 4:
+            ln = d[h + 4]
+            kids.append(["Community", fp.printable(d[h + 5:h + 5 + ln]), h + 3, 2 + ln, []])
+            self.info = "v%s community %s" % (kids[0][1], kids[1][1])
+        else:
+            self.info = "v3"
+        self.tree.append(["SNMP", self.info, p, end - p, kids])
+
+    def _quic(self, p):
+        d, end = self.d, self.end
+        self.proto = "QUIC"
+        if not d[p] & 0x80:
+            self.info = "short header, %d bytes" % (end - p)
+            self.tree.append(["QUIC", self.info, p, end - p, []])
+            return
+        ver = _u32(d, p + 1)
+        dl = d[p + 5]
+        sl = d[p + 6 + dl]
+        kind = ("Initial", "0-RTT", "Handshake", "Retry")[(d[p] >> 4) & 3]
+        self.info = "%s, version %s" % (kind, {1: "1", 0x6B3343CF: "2"}.get(ver, "0x%08x" % ver))
+        self.tree.append(["QUIC", self.info, p, end - p, [
+            ["Type", kind, p, 1, []], ["Version", "0x%08x" % ver, p + 1, 4, []],
+            ["Destination ID", bytes(d[p + 6:p + 6 + dl]).hex(), p + 5, 1 + dl, []],
+            ["Source ID", bytes(d[p + 7 + dl:p + 7 + dl + sl]).hex(), p + 6 + dl, 1 + sl, []]]])
 
     def _dns_name(self, pos, base):
         d, end = self.d, self.end
@@ -466,7 +701,23 @@ class Frame:
         self.info = ", ".join(infos[:4])
 
     def _hello(self, kind, body, base):
-        """Children for a Client/ServerHello body (other handshake messages get none)."""
+        """Children for a hello or a certificate chain (other handshake messages get none)."""
+        if kind == 11 and len(body) >= 3:
+            out = []
+            p, stop = 3, min(len(body), 3 + int.from_bytes(body[0:3], "big"))
+            while p + 3 <= stop and len(out) < 16:
+                ln = int.from_bytes(body[p:p + 3], "big")
+                c = x509.parse(body[p + 3:p + 3 + ln])
+                if c:
+                    at = base + p + 3
+                    out.append(["Certificate", c["cn"], at, ln, [
+                        ["Subject", c["subject"], at, ln, []], ["Issuer", c["issuer"], at, ln, []],
+                        ["Valid", "%s – %s" % (c["not_before"], c["not_after"]), at, ln, []],
+                        ["Names", ", ".join(c["san"]) or "-", at, ln, []], ["Key", c["key"], at, ln, []],
+                        ["Signature", c["signature"], at, ln, []], ["SHA-256", c["sha256"], at, ln, []],
+                        ["JA4X", fp.ja4x(c["der"]), at, ln, []]]])
+                p += 3 + ln
+            return out
         if kind not in (1, 2) or len(body) < 35:
             return []
         out = [["Version", _TLS_VER.get(_u16(body, 0), "0x%04x" % _u16(body, 0)), base, 2, []],
@@ -536,64 +787,77 @@ class Frame:
                               end - p - len(head) - 4, []])
 
 
-def packet_rows(session, reader, flow, offset=0, limit=200):
-    """Packet list for one flow: [frame, ts, from_client, wire_len, proto, info]."""
+def _app_of(session, flow):
+    a = session.store.app[flow]
+    return APPS[a] if a < len(APPS) else ""
+
+
+def packet_rows(session, reader, flow, offset=0, limit=200, marks=None):
+    """Packet list for one flow: [frame, ts, from_client, wire_len, proto, info, search hits]."""
     s = session.store
     frames = s.frames(flow, offset, limit)
     client = session.ip_text[s.a[flow]]
     cport = s.ap[flow]
+    app = _app_of(session, flow)
     rows = []
     for n, off in zip(frames, s.offsets(frames)):
         ts, wlen, lt, data = reader.read(off)
-        f = Frame(data, lt)
+        f = Frame(data, lt, len(data) < wlen, app)
         up = f.src == client and (not f.l4 or f.sport == cport or not cport) if client else True
-        rows.append([n, ts, up, wlen, f.proto, f.info])
-    return {"total": s.flow_ix[flow + 1] - s.flow_ix[flow], "rows": rows}
+        rows.append([n, s.t0[flow] if ts is None else ts, up, wlen, f.proto, f.info, len(marks.get(n, ())) if marks else 0])
+    out = {"total": s.flow_ix[flow + 1] - s.flow_ix[flow], "rows": rows}
+    if marks:                                                # where in the flow the first hit is
+        out["first"] = bisect.bisect_left(s.frames(flow), min(marks))
+    return out
+
+
+def hit_rows(session, reader, hits):
+    """The list of search hits: [frame, ts, client, server, offset, length, began earlier, before, match, after, flow]."""
+    s = session.store
+
+    def shown(raw):
+        return "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
+
+    rows = []
+    for (frame, off, ln, split, flow), pos in zip(hits, s.offsets([h[0] for h in hits])):
+        ts, _, _, data = reader.read(pos)
+        raw = bytes(data)
+        rows.append([frame, s.t0[flow] if ts is None else ts, session.ip_text[s.a[flow]], session.ip_text[s.b[flow]], off, ln,
+                     bool(split), shown(raw[max(0, off - 16):off]), shown(raw[off:off + min(ln, 64)]),
+                     shown(raw[off + ln:off + ln + 24]), flow])
+    return rows
 
 
 def packet(session, reader, frame):
-    ts, wlen, lt, data = reader.read(session.store.offsets([frame])[0])
-    f = Frame(data, lt)
-    return {"frame": frame, "ts": ts, "wire": wlen, "captured": len(data), "linktype": LINKTYPES.get(lt, str(lt)),
+    s = session.store
+    ts, wlen, lt, data = reader.read(s.offsets([frame])[0])
+    flow = s.flow_of(frame)
+    f = Frame(data, lt, len(data) < wlen, _app_of(session, flow))
+    return {"frame": frame, "ts": s.t0[flow] if ts is None else ts, "wire": wlen, "captured": len(data), "linktype": LINKTYPES.get(lt, str(lt)),
             "hex": bytes(data).hex(), "tree": f.tree}
 
 
-def stream(session, reader, flow, limit=262144, max_packets=20000):
-    """Payload of a flow as alternating chunks: [[from_client, hex], ...] (TCP is put back in order)."""
-    s = session.store
-    frames = s.frames(flow, 0, max_packets)
-    client = session.ip_text[s.a[flow]]
-    cport = s.ap[flow]
+def stream(session, reader, flow, limit=262144, raw=False):
+    """Payload of a flow as alternating chunks: [[from_client, hex], ...] (TCP is put back in order).
+    With keys for it, a TLS session is shown as what was said inside, unless ``raw``."""
+    from . import extract
+    t = extract.read(session, reader, flow, limit)
+    tls = None
+    if not raw:
+        t, r = extract.clear(session, reader, flow, limit, t)
+        if r is not None:
+            tls = {"ok": r.ok, "why": r.why, "version": r.version_name, "suite": r.suite_name, "alpn": r.alpn}
+    elif len(getattr(session, "keys", None) or ()):
+        tls = {"ok": False, "why": "", "version": "", "suite": "", "alpn": "", "raw": True}
     chunks = []
-    nxt = [None, None]
     total = 0
-    cut = len(frames) < s.flow_ix[flow + 1] - s.flow_ix[flow]
-    for off in s.offsets(frames):
-        _, _, lt, data = reader.read(off)
-        f = Frame(data, lt)
-        if not f.l4 or f.end <= f.pay:
-            continue
-        side = 0 if (f.src == client and f.sport == cport) else 1
-        body = bytes(data[f.pay:f.end])
-        if f.l4 == "tcp":
-            if nxt[side] is not None:
-                diff = (f.seq - nxt[side]) & 0xFFFFFFFF
-                if diff >= 0x80000000:                       # retransmitted bytes: keep only what is new
-                    skip = (nxt[side] - f.seq) & 0xFFFFFFFF
-                    if skip >= len(body):
-                        continue
-                    body = body[skip:]
-                    f.seq = nxt[side]
-            nxt[side] = (f.seq + len(body)) & 0xFFFFFFFF
-        if total + len(body) > limit:
-            body = body[:limit - total]
-            cut = True
+    for side, body in t.chunks:
+        body = bytes(body[:limit - total])
         total += len(body)
-        if chunks and chunks[-1][0] == (side == 0) and f.l4 == "tcp":
-            chunks[-1][1] += body.hex()
-        else:
-            chunks.append([side == 0, body.hex()])
+        chunks.append([side == 0, body.hex()])
         if total >= limit:
-            cut = True
             break
-    return {"chunks": chunks, "bytes": total, "cut": cut}
+    out = {"chunks": chunks, "bytes": total, "cut": t.cut or total < t.bytes, "lost": t.lost}
+    if tls is not None:
+        out["tls"] = tls
+    return out

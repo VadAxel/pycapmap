@@ -38,7 +38,7 @@ def call(base, name, token, post=None, host=None, **params):
     req = urllib.request.Request(base + "/api/" + name + ("?" + qs if qs else ""),
                                  data=json.dumps(post).encode() if post is not None else None)
     if token:
-        req.add_header("X-Pycapmap", token)
+        req.add_header("X-Trawl", token)
     if host:
         req.add_header("Host", host)
     try:
@@ -183,3 +183,58 @@ def test_cache_is_private(tmp_path):
     os.chmod(engine.CACHE, 0o755)                                      # an older cache: fixed on reuse too
     engine.prepare(path)
     assert stat.S_IMODE(os.stat(engine.CACHE).st_mode) == 0o700
+
+
+def test_items_of_a_session_and_saving_one(app):
+    a, base, path, gz, folder = app
+    call(base, "open", a.token, post={"path": path})
+    wait_ready(a, base)
+    flow = call(base, "flows", a.token, q="is:selfsigned", limit=1)[1]["rows"][0][0]
+    code, res = call(base, "items", a.token, flow=flow)
+    assert code == 200 and not res["lost"]
+    kinds = [i["kind"] for i in res["items"]]
+    assert kinds[:3] == ["tls", "tls", "cert"]
+    cert = res["items"][2]
+    assert cert["save"] and cert["name"].endswith(".pem") and "self-signed" in cert["info"] and "data" not in cert
+    req = urllib.request.Request("%s/api/item?flow=%d&n=2" % (base, flow), headers={"X-Trawl": a.token})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        body = r.read()
+        assert r.headers["Content-Type"] == "application/octet-stream"
+        assert r.headers["Content-Disposition"] == 'attachment; filename="%s"' % cert["name"]
+        assert r.headers["X-Content-Type-Options"] == "nosniff"
+    assert body.startswith(b"-----BEGIN CERTIFICATE-----") and len(body) == cert["size"]
+    assert call(base, "item", a.token, flow=flow, n=0)[0] == 400              # a hello has nothing to save
+    assert call(base, "item", a.token, flow=flow, n=99)[0] == 400
+    assert call(base, "items", a.token, flow=10 ** 9)[0] == 400
+    assert call(base, "items", None, flow=flow)[0] == 403
+
+
+def test_items_of_the_whole_filter(app, monkeypatch):
+    from py_func import server
+    a, base, path, gz, folder = app
+    call(base, "open", a.token, post={"path": path})
+    wait_ready(a, base)
+
+    def done(**kw):
+        for _ in range(400):
+            code, res = call(base, "wide", a.token, **kw)
+            assert code == 200
+            if res["state"] != "run":
+                return res
+            time.sleep(0.02)
+        raise AssertionError("still running")
+
+    res = done(q="is:selfsigned", sort="kind", desc=0)
+    assert res["state"] == "done" and res["total"] > 0 and res["rows"][0][0] == "cert"
+    flows = {r[3] for r in res["rows"]}
+    assert flows <= set(call(base, "flows", a.token, q="is:selfsigned", limit=1000)[1]["rows"][i][0]
+                        for i in range(len(flows)))
+    assert done(q="is:selfsigned", sort="kind", desc=1)["rows"][0][0] == "tls"       # sorted again, not read again
+    assert done(q="app:dns")["flows"] == 0                                            # nothing worth a wide look
+    monkeypatch.setattr(server, "WIDE_PACKETS", 10)
+    res = call(base, "wide", a.token, q="app:http")[1]
+    assert res["state"] == "ask" and res["flows"] > 0 and res["packets"] > 10 and res["rows"] == []
+    res = done(q="app:http", go=1)
+    assert res["state"] == "done" and any(r[0] == "http" for r in res["rows"])
+    assert call(base, "wide_cancel", a.token, post={})[0] == 200
+    assert call(base, "wide", a.token, q="((")[0] == 400

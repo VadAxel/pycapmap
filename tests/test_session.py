@@ -279,9 +279,54 @@ def test_alternatives_and_sorting(cap):
     g = se.groups("", "port", "value", False)["rows"]
     ports = [int(r[0]) for r in g]
     assert ports == sorted(ports)
-    g = se.groups("-is:noise", "name", "value", False)["rows"]
-    names = [r[0].lower() for r in g]
-    assert names == sorted(names)
+    for desc in (False, True):                                          # no name: last either way
+        names = [r[0].lower() for r in se.groups("-is:noise", "name", "value", desc)["rows"]]
+        assert names[-1] == "" and names[:-1] == sorted(names[:-1], reverse=desc)
+    ips = [r[0] for r in se.groups("", "client", "value", False)["rows"] if "." in r[0]]
+    assert ips == sorted(ips, key=lambda t: [int(x) for x in t.split(".")])     # by address, not as text
+
+
+def test_filter_corners(cap):
+    w, se, rd = cap
+    n = se.n
+
+    def count(q):
+        return len(se.match(q))
+
+    for bad in ("bytes>", "tls<", "t>", "name:", "is:", "port:", "flow:x", "dur=", "- )", '""', '"open', "flow:²",
+                "flow:" + "9" * 5000, "tls:9", "not or x", "(" * 60 + "port:1" + ")" * 60, "t:99:99:99:99", "nmae:x"):
+        with pytest.raises(FilterError):
+            se.match(bad)
+    assert count(" or ".join("port:%d" % p for p in range(600))) == count("port:0-599")       # long, but flat
+    assert count("- " * 30 + "port:443") == count("port:443")
+    assert count("proto:6") == count("proto:tcp") and count("proto:6,17") == count("proto:tcp,udp")
+    assert count("2001:db8::1") == 0 and count("fe80::/10") >= 0                               # addresses, not keys
+    row = se.row(se.match("app:tls")[0])
+    assert count("sport:%d client:%s" % (row[3], row[2])) >= 1 and count("dport:%d" % row[5]) == count("port>=%d port<=%d" % (row[5], row[5]))
+    assert count('name:"=www.google.com"') == count("name:=www.google.com") > 0
+    assert count('name:"=www.google.com,=github.com"') == count("name:=www.google.com") + count("name:=github.com")
+    assert count(r'name:"=no\,such\"name"') == 0
+    tcp = count("svc:=TCP")
+    assert tcp > 0 and tcp == sum(1 for i in range(n) if se.row(i)[8] == "TCP")
+    ja4 = se.row(se.match("app:tls")[0])[15]
+    assert count("ja4:=" + ja4) == sum(1 for i in range(n) if se.row(i)[15] == ja4)
+    assert count("ja4:%s*" % ja4[:8]) >= count("ja4:=" + ja4)
+    assert count("tls:0x0303") == count("tls:1.2") and count("tls<0x0304") == count("tls<1.3")
+    assert _same_spacing(se)
+    from py_func.session import _glob
+    for pat, text, want in (("*", "", True), ("a*", "abc", True), ("*c", "abc", True), ("a*c", "ac", True), ("a*c", "abd", False),
+                            ("*b*", "abc", True), ("a**c", "abbbc", True), ("ab*ba", "aba", False), ("*a*a*a", "aa", False),
+                            ("*.example.com", "x.example.com", True), ("*.example.com", "example.com", False)):
+        assert _glob(pat)(text) is want, (pat, text)
+    import time
+    t = time.time()
+    assert count("name:" + "*a" * 3000 + "*b") == 0 and count("name:" + "*" * 20000 + "zz") == 0
+    assert time.time() - t < 2                                            # a pattern cannot make it crawl
+
+
+def _same_spacing(se):
+    """Spaces inside quotes are part of the value; outside they only separate."""
+    return se.match('port:443   is:tls') is se.match("port:443 is:tls") and se.match('name:"a  b"') is not se.match('name:"a b"')
 
 
 def test_empty_capture_opens(tmp_path):

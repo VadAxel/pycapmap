@@ -56,6 +56,10 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn md5_hex(data: &[u8]) -> String {
+    hex(&md5(data))
+}
+
+pub fn md5(data: &[u8]) -> [u8; 16] {
     let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
     for block in padded(data, false).chunks_exact(64) {
         let mut m = [0u32; 16];
@@ -85,48 +89,215 @@ pub fn md5_hex(data: &[u8]) -> String {
     for (i, v) in [a0, b0, c0, d0].iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
-    hex(&out)
+    out
+}
+
+#[inline]
+fn md5_block(s: &mut [u32; 4], block: &[u8]) {
+    #[inline(always)]
+    fn f1(b: u32, c: u32, d: u32) -> u32 {
+        d ^ (b & (c ^ d))
+    }
+    #[inline(always)]
+    fn f2(b: u32, c: u32, d: u32) -> u32 {
+        c ^ (d & (b ^ c))
+    }
+    #[inline(always)]
+    fn f3(b: u32, c: u32, d: u32) -> u32 {
+        b ^ c ^ d
+    }
+    #[inline(always)]
+    fn f4(b: u32, c: u32, d: u32) -> u32 {
+        c ^ (b | !d)
+    }
+    let mut m = [0u32; 16];
+    for (i, w) in m.iter_mut().enumerate() {
+        *w = u32::from_le_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+    }
+    let (mut a, mut b, mut c, mut d) = (s[0], s[1], s[2], s[3]);
+    // one step: $a = $b + rotl($a + f($b, $c, $d) + word + constant, shift); four of them turn the wheel once
+    macro_rules! step {
+        ($f:ident, $a:ident, $b:ident, $c:ident, $d:ident, $i:expr, $g:expr, $s:expr) => {
+            $a = $b.wrapping_add($a.wrapping_add($f($b, $c, $d)).wrapping_add(m[($g) & 15]).wrapping_add(MD5_K[$i]).rotate_left($s));
+        };
+    }
+    // $mul and $add say which word a step takes: word (step * $mul + $add) mod 16
+    macro_rules! round {
+        ($from:expr, $f:ident, $mul:expr, $add:expr, $s0:expr, $s1:expr, $s2:expr, $s3:expr) => {
+            let mut i = $from;
+            while i < $from + 16 {
+                step!($f, a, b, c, d, i, $mul * i + $add, $s0);
+                step!($f, d, a, b, c, i + 1, $mul * (i + 1) + $add, $s1);
+                step!($f, c, d, a, b, i + 2, $mul * (i + 2) + $add, $s2);
+                step!($f, b, c, d, a, i + 3, $mul * (i + 3) + $add, $s3);
+                i += 4;
+            }
+        };
+    }
+    round!(0, f1, 1, 0, 7, 12, 17, 22);
+    round!(16, f2, 5, 1, 5, 9, 14, 20);
+    round!(32, f3, 3, 5, 4, 11, 16, 23);
+    round!(48, f4, 7, 0, 6, 10, 15, 21);
+    s[0] = s[0].wrapping_add(a);
+    s[1] = s[1].wrapping_add(b);
+    s[2] = s[2].wrapping_add(c);
+    s[3] = s[3].wrapping_add(d);
+}
+
+/// The first 8 bytes of MD5(head + body) as a little-endian number, 1 for 0.  `head` is shorter than
+/// a block.  Nothing is copied but the ends.
+pub fn md5_key(head: &[u8], body: &[u8]) -> u64 {
+    let mut s = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    let mut buf = [0u8; 64];
+    let mut fill = head.len();
+    buf[..fill].copy_from_slice(head);
+    let mut rest = body;
+    if fill > 0 {
+        let take = (64 - fill).min(rest.len());
+        buf[fill..fill + take].copy_from_slice(&rest[..take]);
+        fill += take;
+        rest = &rest[take..];
+        if fill == 64 {
+            md5_block(&mut s, &buf);
+            fill = 0;
+        }
+    }
+    if fill == 0 {
+        while rest.len() >= 64 {
+            md5_block(&mut s, &rest[..64]);
+            rest = &rest[64..];
+        }
+        buf[..rest.len()].copy_from_slice(rest);
+        fill = rest.len();
+    }
+    buf[fill] = 0x80;
+    buf[fill + 1..].fill(0);
+    if fill + 1 > 56 {
+        md5_block(&mut s, &buf);
+        buf.fill(0);
+    }
+    buf[56..].copy_from_slice(&(((head.len() + body.len()) as u64).wrapping_mul(8)).to_le_bytes());
+    md5_block(&mut s, &buf);
+    let key = (s[0] as u64) | ((s[1] as u64) << 32);
+    if key == 0 {
+        1
+    } else {
+        key
+    }
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
+    hex(&sha256(data))
+}
+
+/// HMAC with SHA-256 (RFC 2104).
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&sha256(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend(block.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(data);
+    let mut outer = Vec::with_capacity(96);
+    outer.extend(block.iter().map(|b| b ^ 0x5C));
+    outer.extend_from_slice(&sha256(&inner));
+    sha256(&outer)
+}
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] =
         [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    #[cfg(target_arch = "aarch64")]
+    let fast = !portable() && std::arch::is_aarch64_feature_detected!("sha2");
     for block in padded(data, true).chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        #[cfg(target_arch = "aarch64")]
+        if fast {
+            // SAFETY: the processor has these instructions, and a block is 64 bytes.
+            unsafe { sha256_block_hw(&mut h, block) };
+            continue;
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let mut v = h;
-        for i in 0..64 {
-            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
-            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA_K[i]).wrapping_add(w[i]);
-            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-            let t2 = s0.wrapping_add(maj);
-            v[7] = v[6];
-            v[6] = v[5];
-            v[5] = v[4];
-            v[4] = v[3].wrapping_add(t1);
-            v[3] = v[2];
-            v[2] = v[1];
-            v[1] = v[0];
-            v[0] = t1.wrapping_add(t2);
-        }
-        for i in 0..8 {
-            h[i] = h[i].wrapping_add(v[i]);
-        }
+        sha256_block(&mut h, block);
     }
     let mut out = [0u8; 32];
     for (i, v) in h.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
     }
-    hex(&out)
+    out
+}
+
+/// TRAWL_PORTABLE in the environment: what only some processors can do is not used, so that the
+/// code for the others can be tested on one that can.
+pub fn portable() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        0 => {
+            let yes = std::env::var_os("TRAWL_PORTABLE").is_some();
+            STATE.store(1 + yes as u8, Relaxed);
+            yes
+        }
+        state => state == 2,
+    }
+}
+
+fn sha256_block(h: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let mut v = *h;
+    for i in 0..64 {
+        let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+        let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+        let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA_K[i]).wrapping_add(w[i]);
+        let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+        let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+        let t2 = s0.wrapping_add(maj);
+        v[7] = v[6];
+        v[6] = v[5];
+        v[5] = v[4];
+        v[4] = v[3].wrapping_add(t1);
+        v[3] = v[2];
+        v[2] = v[1];
+        v[1] = v[0];
+        v[0] = t1.wrapping_add(t2);
+    }
+    for i in 0..8 {
+        h[i] = h[i].wrapping_add(v[i]);
+    }
+}
+
+/// The same with the processor's own SHA-256 steps, four rounds at a time.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,sha2")]
+unsafe fn sha256_block_hw(h: &mut [u32; 8], block: &[u8]) {
+    use std::arch::aarch64::*;
+    let (first, second) = (vld1q_u32(h.as_ptr()), vld1q_u32(h.as_ptr().add(4)));
+    let (mut abcd, mut efgh) = (first, second);
+    let mut w = [vdupq_n_u32(0); 4];
+    for (i, words) in w.iter_mut().enumerate() {
+        *words = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16 * i))));
+    }
+    for i in 0..16 {
+        let wk = vaddq_u32(w[i % 4], vld1q_u32(SHA_K.as_ptr().add(4 * i)));
+        if i < 12 {
+            // the four words sixteen further on
+            w[i % 4] = vsha256su1q_u32(vsha256su0q_u32(w[i % 4], w[(i + 1) % 4]), w[(i + 2) % 4], w[(i + 3) % 4]);
+        }
+        let before = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, wk);
+        efgh = vsha256h2q_u32(efgh, before, wk);
+    }
+    vst1q_u32(h.as_mut_ptr(), vaddq_u32(abcd, first));
+    vst1q_u32(h.as_mut_ptr().add(4), vaddq_u32(efgh, second));
 }
 
 /// FxHash-style hasher: fast, not collision resistant, fine for in-process tables.

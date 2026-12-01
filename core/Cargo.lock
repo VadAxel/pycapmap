@@ -3,5 +3,5 @@
 version = 3
 
 [[package]]
-name = "pycapmap-core"
+name = "trawl-core"
 version = "0.1.0"

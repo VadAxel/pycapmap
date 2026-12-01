@@ -3,7 +3,7 @@
 core/target
 tests
 images
-pycapmap-output
+trawl-output
 **/__pycache__
 *.pcap
 *.pcapng

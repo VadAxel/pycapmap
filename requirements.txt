@@ -1,1 +1,1 @@
-# nothing to install: pycapmap runs on the Python standard library
+# nothing to install: trawl runs on the Python standard library

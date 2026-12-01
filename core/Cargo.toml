@@ -1,11 +1,11 @@
 [package]
-name = "pycapmap-core"
+name = "trawl-core"
 version = "0.1.0"
 edition = "2021"
-description = "Packet engine for pycapmap. Mirrors py_func/engine_py.py; no dependencies."
+description = "Packet engine for trawl. Mirrors py_func/engine_py.py; no dependencies."
 
 [[bin]]
-name = "pycapmap-core"
+name = "trawl-core"
 path = "src/main.rs"
 
 [profile.release]

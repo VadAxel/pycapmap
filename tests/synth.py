@@ -179,7 +179,7 @@ def _name(pairs):
 def certificate(cn, issuer="Synth CA", self_signed=False):
     """A structurally valid X.509 certificate (the signature is filler)."""
     sig = _der(0x30, _der(0x06, bytes.fromhex("2a864886f70d01010b")) + b"\x05\x00")
-    subject = _name([("550406", "SE"), ("55040a", "pycapmap"), ("550403", cn)])
+    subject = _name([("550406", "SE"), ("55040a", "trawl"), ("550403", cn)])
     issuer_name = subject if self_signed else _name([("550406", "US"), ("55040a", issuer), ("550403", issuer + " R3")])
     exts = b"".join(_der(0x30, _der(0x06, bytes.fromhex(oid)) + _der(0x04, b"\x30\x00"))
                     for oid in (("551d13",) if self_signed else ("551d0f", "551d25", "551d13", "551d0e", "551d23", "551d11")))
@@ -224,6 +224,204 @@ def arp_request(src_ip, dst_ip, src=mac(1)):
 
 
 # ---------------------------------------------------------------------------
+# tunnels: each takes what goes inside and returns what the outer IP header carries
+# ---------------------------------------------------------------------------
+
+def gre(payload, proto=0x0800, key=None, seq=None, csum=False):
+    flags = (0x8000 if csum else 0) | (0x2000 if key is not None else 0) | (0x1000 if seq is not None else 0)
+    out = struct.pack("!HH", flags, proto)
+    if csum:
+        out += b"\x00" * 4
+    if key is not None:
+        out += struct.pack("!I", key)
+    if seq is not None:
+        out += struct.pack("!I", seq)
+    return out + payload
+
+
+def erspan2(frame, session):
+    return gre(struct.pack("!HHI", 0x1000, session & 0x3FF, 0) + frame, proto=0x88BE, seq=1)
+
+
+def erspan3(frame, session, platform=False):
+    head = struct.pack("!HHIHH", 0x2000, session & 0x3FF, 0, 0, 1 if platform else 0)
+    return gre(head + (b"\x00" * 8 if platform else b"") + frame, proto=0x22EB, seq=1)
+
+
+def pptp(packet, call=7, seq=1, ack=None):
+    """Enhanced GRE (version 1) carrying PPP."""
+    ppp = b"\xff\x03\x00\x21" + packet
+    flags = 0x3001 | (0x0080 if ack is not None else 0)
+    out = struct.pack("!HHHHI", flags, 0x880B, len(ppp), call, seq)
+    if ack is not None:
+        out += struct.pack("!I", ack)
+    return out + ppp
+
+
+def vxlan(frame, vni, sport=51000, dport=4789):
+    return udp(sport, dport, b"\x08\x00\x00\x00" + vni.to_bytes(3, "big") + b"\x00" + frame)
+
+
+def vxlan_gpe(packet, vni, nxt=1):
+    return udp(51000, 4790, bytes([0x0C, 0, 0, nxt]) + vni.to_bytes(3, "big") + b"\x00" + packet)
+
+
+def geneve(payload, vni, proto=0x6558, options=b""):
+    return udp(51000, 6081, bytes([len(options) // 4, 0]) + struct.pack("!H", proto) + vni.to_bytes(3, "big")
+               + b"\x00" + options + payload)
+
+
+def gtpu(packet, teid, seq=None, ext=False, sport=2152, dport=2152):
+    body = b""
+    flags = 0x30
+    if seq is not None or ext:
+        flags |= 0x02 | (0x04 if ext else 0)
+        body = struct.pack("!HBB", seq or 0, 0, 0x85 if ext else 0)
+        if ext:
+            body += b"\x01\x00\x09\x00"                   # one extension header, then none
+    body += packet
+    return udp(sport, dport, struct.pack("!BBHI", flags, 0xFF, len(body), teid) + body)
+
+
+def teredo(packet, origin=False, auth=False):
+    head = b""
+    if auth:
+        head += b"\x00\x01\x00\x00" + bytes(9)
+    if origin:
+        head += b"\x00\x00" + bytes(6)
+    return udp(51000, 3544, head + packet)
+
+
+def l2tp(packet, tunnel, session, length=True, seq=False):
+    ppp = b"\xff\x03\x00\x21" + packet
+    flags = 0x0002 | (0x4000 if length else 0) | (0x0800 if seq else 0)
+    body = struct.pack("!HH", tunnel, session) + (b"\x00" * 4 if seq else b"") + ppp
+    head = struct.pack("!H", flags) + (struct.pack("!H", len(body) + 4) if length else b"")
+    return udp(1701, 1701, head + body)
+
+
+def etherip(frame):
+    return b"\x30\x00" + frame
+
+
+def mpls(packet, labels=(16,)):
+    out = b""
+    for i, label in enumerate(labels):
+        out += struct.pack("!I", (label << 12) | (0x100 if i == len(labels) - 1 else 0) | 64)
+    return out + packet
+
+
+def pppoe(packet, session=1, proto=0x0021):
+    return struct.pack("!BBHHH", 0x11, 0, session, len(packet) + 2, proto) + packet
+
+
+def pbb(frame, isid=100):
+    return struct.pack("!I", isid) + frame
+
+
+def capwap(frame):
+    """CAPWAP data channel carrying an 802.3 frame."""
+    return udp(5247, 5247, bytes([0x00, 0x10, 0x00, 0x00, 0, 0, 0, 0]) + frame)
+
+
+# ---------------------------------------------------------------------------
+# SSH key exchange and QUIC Initial packets
+# ---------------------------------------------------------------------------
+
+def ssh_packet(payload):
+    pad = 8 - (5 + len(payload)) % 8
+    pad += 8 if pad < 4 else 0
+    return struct.pack("!IB", 1 + len(payload) + pad, pad) + payload + bytes(pad)
+
+
+def ssh_kexinit(lists):
+    """SSH_MSG_KEXINIT with the ten name lists given (bytes each)."""
+    return ssh_packet(b"\x14" + bytes(range(16)) + b"".join(struct.pack("!I", len(x)) + x for x in lists) + bytes(5))
+
+
+def quic_client_hello(sni, alpn=(b"h3",), grease=False, key_share=32, pad=0, ciphers=(0x1301, 0x1302, 0x1303)):
+    """The handshake message of a TLS 1.3 ClientHello as QUIC carries it (no record around it)."""
+    exts = _ext(0x3A3A) if grease else b""
+    if sni:
+        host = sni.encode()
+        exts += _ext(0, struct.pack("!HBH", len(host) + 3, 0, len(host)) + host)
+    exts += _ext(10, _u16list(([0x2A2A] if grease else []) + [0x001D, 0x0017, 0x0018]))
+    exts += _ext(13, _u16list([0x0403, 0x0804, 0x0401, 0x0503, 0x0805]))
+    if alpn:
+        body = b"".join(bytes([len(x)]) + x for x in alpn)
+        exts += _ext(16, struct.pack("!H", len(body)) + body)
+    exts += _ext(43, _u16list(([0x1A1A] if grease else []) + [0x0304], width=1))
+    exts += _ext(45, b"\x01\x01")
+    share = struct.pack("!HH", 0x001D, key_share) + bytes(i * 7 & 255 for i in range(key_share))
+    exts += _ext(51, struct.pack("!H", len(share)) + share)
+    exts += _ext(57, b"\x01\x02\x67\x10\x04\x04\x80\x10\x00\x00\x0f\x00")      # QUIC transport parameters
+    if pad:
+        exts += _ext(21, bytes(pad))
+    body = b"\x03\x03" + bytes(range(32)) + b"\x00" + _u16list(([0x0A0A] if grease else []) + list(ciphers)) + b"\x01\x00" \
+        + struct.pack("!H", len(exts)) + exts
+    return _handshake(1, body)
+
+
+def quic_server_hello(cipher=0x1301):
+    exts = _ext(43, b"\x03\x04") + _ext(51, struct.pack("!HH", 0x001D, 32) + bytes(range(64, 96)))
+    return _handshake(2, b"\x03\x03" + bytes(range(96, 128)) + b"\x00" + struct.pack("!H", cipher) + b"\x00"
+                      + struct.pack("!H", len(exts)) + exts)
+
+
+def quic_crypto(data, offset=0):
+    from py_func.quic import put_varint
+    return b"\x06" + put_varint(offset) + put_varint(len(data)) + data
+
+
+def quic_handshake(sni, version=1, dcid=bytes(range(1, 9)), scid=b"\xc1" * 5, pieces=1, datagrams=1, rnd=None, retry=False,
+                   server=True, **hello):
+    """The datagrams of a QUIC handshake as far as anyone can read it: [(from the client, UDP payload)].
+
+    The ClientHello is cut into ``pieces`` CRYPTO frames (in random order with ``rnd``, PING and ACK frames
+    between them) over ``datagrams`` Initial packets.  With ``retry`` the server asks the client to come again.
+    """
+    from py_func import quic
+    message = quic_client_hello(sni, **hello)
+    out = []
+
+    def initials(k, token, first_pn):
+        cuts = sorted(rnd.sample(range(1, len(message)), pieces - 1)) if rnd and pieces > 1 else \
+            [len(message) * i // pieces for i in range(1, pieces)]
+        parts = [(a, message[a:b]) for a, b in zip([0] + cuts, cuts + [len(message)])]
+        if rnd:
+            rnd.shuffle(parts)
+        per = -(-len(parts) // datagrams)
+        for n in range(datagrams):
+            frames = b""
+            for off, part in parts[n * per:(n + 1) * per]:
+                if rnd and rnd.random() < 0.5:
+                    frames += rnd.choice((b"\x01", bytes(rnd.randrange(1, 9)), b"\x02\x00\x40\x19\x00\x00",
+                                          b"\x03\x09\x00\x01\x02\x01\x01\x01\x00\x00"))
+                frames += quic_crypto(part, off)
+            out.append((True, quic.seal_initial(k, frames, scid=scid, pn=first_pn + n, token=token,
+                                                pn_size=rnd.randrange(1, 5) if rnd else 4)))
+
+    k = quic.keys(version, dcid)
+    initials(k, b"", 0)
+    if retry:                                                # (its integrity tag is not a real one)
+        again = b"\xd7" * 8
+        kind = k.kinds[quic.RETRY]
+        out.append((False, bytes((0xC0 | kind << 4 | 0x0F,)) + version.to_bytes(4, "big") + bytes((len(scid),)) + scid
+                    + bytes((len(again),)) + again + b"token-from-the-server" + bytes(16)))
+        k = quic.keys(version, again)
+        initials(k, b"token-from-the-server", datagrams)
+    if server:
+        frames = b"\x02\x00\x00\x00\x00" + quic_crypto(quic_server_hello())
+        first = quic.seal_initial(k, frames, dcid=scid, scid=b"\x5e" * 8, server=True, size=0)
+        kind = k.kinds[quic.HANDSHAKE]                       # coalesced with it: a Handshake packet nobody can read
+        rest = bytes((0xC0 | kind << 4,)) + version.to_bytes(4, "big") + bytes((len(scid),)) + scid + b"\x08" + b"\x5e" * 8 \
+            + b"\x40\x64" + bytes(i * 13 & 255 for i in range(100))
+        out.append((False, first + rest))
+        out.append((True, b"\x40" + b"\x5e" * 8 + bytes(i * 5 & 255 for i in range(40))))    # short header: 1-RTT
+    return out
+
+
+# ---------------------------------------------------------------------------
 # writers
 # ---------------------------------------------------------------------------
 
@@ -256,7 +454,7 @@ class CaptureWriter:
             self._rec = struct.Struct(e + "IIII").pack
             self._frac = 1e9 if nanos else 1e6
         else:
-            app = b"pycapmap synth"
+            app = b"trawl synth"
             opt = struct.pack(e + "HH", 4, len(app)) + app + b"\x00" * (-len(app) % 4) + struct.pack(e + "HH", 0, 0)
             body = struct.pack(e + "IHHq", 0x1A2B3C4D, 1, 0, -1) + opt
             self._block(0x0A0D0D0A, body)
@@ -457,7 +655,7 @@ def office_capture(path, packets=20000, seed=7, fmt="pcap", clients=24, bad_ips=
                    (6, hosts[3], 41000, servers[SITES[0]][0], 443))
         big = udp(5000, 5001, bytes(2000))
         w.write_ip(t + 0.92, eth(ipv4(hosts[4], gw, 17, big[:1480], frag=0x2000, ident=7)), (17, hosts[4], 5000, gw, 5001))
-        w.write_ip(t + 0.921, eth(ipv4(hosts[4], gw, 17, big[1480:], frag=185, ident=7)), (17, hosts[4], 0, gw, 0))
+        w.write_ip(t + 0.921, eth(ipv4(hosts[4], gw, 17, big[1480:], frag=185, ident=7)), (17, hosts[4], 5000, gw, 5001))   # with its first fragment
 
         # ---- things an analyst should notice ---------------------------------
         scanner = ip4("45.155.205.233")
